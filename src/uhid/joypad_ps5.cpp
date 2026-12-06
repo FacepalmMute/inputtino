@@ -506,7 +506,9 @@ void PS5Joypad::set_on_rumble(const std::function<void(int, int)> &callback) {
  */
 static __le16 to_le_signed(float original, float value) {
   value = std::clamp(value, static_cast<float>(SHRT_MIN), static_cast<float>(SHRT_MAX));
-  return htole16(value);
+  // Through int16_t: a negative float converted to an unsigned type is undefined, and
+  // aarch64's fcvtzu makes it 0.
+  return htole16(static_cast<uint16_t>(static_cast<int16_t>(value)));
 }
 
 void PS5Joypad::set_motion(PS5Joypad::MOTION_TYPE type, float x, float y, float z) {
