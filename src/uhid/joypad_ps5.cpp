@@ -126,6 +126,15 @@ static void on_uhid_event(std::shared_ptr<PS5JoypadState> state, uhid_event ev, 
     // TODO: signal error somehow
     break;
   }
+  case UHID_SET_REPORT: {
+    // The kernel waits five seconds for an answer before it gives up on the request.
+    uhid_event answer{};
+    answer.type = UHID_SET_REPORT_REPLY;
+    answer.u.set_report_reply.id = ev.u.set_report.id;
+    answer.u.set_report_reply.err = 0;
+    auto res = uhid::uhid_write(fd, &answer);
+    break;
+  }
   case UHID_OUTPUT: { // This is sent if the HID device driver wants to send raw data to the device
     // Here is where we'll get Rumble and LED events
     // Check the first byte to see if it's a USB or BT report
