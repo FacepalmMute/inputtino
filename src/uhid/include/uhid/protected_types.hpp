@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include <mutex>
 #include <inputtino/input.hpp>
 #include <optional>
 #include <uhid/ps5.hpp>
@@ -7,6 +8,12 @@
 
 namespace inputtino {
 struct PS5JoypadState {
+  /**
+   * Held while the state below is read or changed: the setters, the thread that repeats the
+   * report every 10 ms and the thread that reads uhid's events all reach it.
+   */
+  std::mutex mutex;
+
   std::shared_ptr<uhid::Device> dev;
   /**
    * This will be the MAC address of the device
