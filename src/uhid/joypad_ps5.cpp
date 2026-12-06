@@ -20,6 +20,7 @@ static uint32_t sign_crc32(uint32_t seed, const unsigned char *buffer, size_t le
   return crc;
 }
 
+// Called with state.mutex held.
 static void send_report(PS5JoypadState &state) {
   { // setup timestamp and increase seq_number
     state.current_state.seq_number++;
@@ -155,16 +156,25 @@ static void on_uhid_event(std::shared_ptr<PS5JoypadState> state, uhid_event ev, 
      * The PS5 joypad seems to report values in the range 0-255,
      * we'll turn those into 0-0xFFFF
      */
+    std::optional<std::function<void(int, int)>> on_rumble;
+    std::optional<std::function<void(const PS5Joypad::TriggerEffect &)>> on_trigger_effect;
+    std::optional<std::function<void(int, int, int)>> on_led;
+    {
+      std::lock_guard lock(state->mutex);
+      on_rumble = state->on_rumble;
+      on_trigger_effect = state->on_trigger_effect;
+      on_led = state->on_led;
+    }
     if (report.valid_flag0 & uhid::MOTOR_OR_COMPATIBLE_VIBRATION || report.valid_flag2 & uhid::COMPATIBLE_VIBRATION) {
       auto left = (report.motor_left / 255.0f) * 0xFFFF;
       auto right = (report.motor_right / 255.0f) * 0xFFFF;
-      if (state->on_rumble) {
-        (*state->on_rumble)(left, right);
+      if (on_rumble) {
+        (*on_rumble)(left, right);
       }
     } else if (report.valid_flag0 == 0 && report.valid_flag1 == 0 && report.valid_flag2 == 0) {
       // Seems to be a special stop rumble event, let's propagate it
-      if (state->on_rumble) {
-        (*state->on_rumble)(0, 0);
+      if (on_rumble) {
+        (*on_rumble)(0, 0);
       }
     }
 
@@ -173,7 +183,7 @@ static void on_uhid_event(std::shared_ptr<PS5JoypadState> state, uhid_event ev, 
      */
     bool right_trigger = report.valid_flag0 & uhid::RIGHT_TRIGGER_EFFECT;
     bool left_trigger = report.valid_flag0 & uhid::LEFT_TRIGGER_EFFECT;
-    if ((right_trigger || left_trigger) && state->on_trigger_effect) {
+    if ((right_trigger || left_trigger) && on_trigger_effect) {
       auto left_array_start = std::begin(report.left_trigger_effect);
       auto left_array_end = std::end(report.left_trigger_effect);
       auto right_array_start = std::begin(report.right_trigger_effect);
@@ -197,7 +207,7 @@ static void on_uhid_event(std::shared_ptr<PS5JoypadState> state, uhid_event ev, 
                                            .type_right = report.right_trigger_effect_type};
         std::copy(left_array_start, left_array_end, std::begin(effect.left));
         std::copy(right_array_start, right_array_end, std::begin(effect.right));
-        (*state->on_trigger_effect)(effect);
+        (*on_trigger_effect)(effect);
       }
     }
 
@@ -205,9 +215,9 @@ static void on_uhid_event(std::shared_ptr<PS5JoypadState> state, uhid_event ev, 
      * LED
      */
     if (report.valid_flag1 & uhid::LIGHTBAR_ENABLE) {
-      if (state->on_led) {
+      if (on_led) {
         // TODO: should we blend brightness?
-        (*state->on_led)(report.lightbar_red, report.lightbar_green, report.lightbar_blue);
+        (*on_led)(report.lightbar_red, report.lightbar_green, report.lightbar_blue);
       }
     }
   }
@@ -230,7 +240,11 @@ PS5Joypad::PS5Joypad(uint16_t vendor_id, std::array<unsigned char, 6> mac_addres
 
 PS5Joypad::~PS5Joypad() {
   if (this->_state && this->_state->dev) {
-    this->_state->stop_repeat_thread = true;
+    {
+      // Under the lock: the repeating thread sends no report after this.
+      std::lock_guard lock(this->_state->mutex);
+      this->_state->stop_repeat_thread = true;
+    }
     if (this->_send_input_thread.joinable()) {
       this->_send_input_thread.join();
     }
@@ -289,8 +303,14 @@ Result<PS5Joypad> PS5Joypad::create(const DeviceDefinition &device) {
 
     // Readers will expect frequent events event if the state hasn't changed
     joypad._send_input_thread = std::thread([state = joypad._state]() {
-      while (!state->stop_repeat_thread) {
-        send_report(*state);
+      while (true) {
+        {
+          std::lock_guard lock(state->mutex);
+          if (state->stop_repeat_thread) {
+            break;
+          }
+          send_report(*state);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     });
@@ -390,6 +410,7 @@ std::vector<std::string> PS5Joypad::get_nodes() const {
 }
 
 void PS5Joypad::set_pressed_buttons(unsigned int pressed) {
+  std::lock_guard lock(this->_state->mutex);
   { // First reset everything to non-pressed
     this->_state->current_state.buttons[0] = 0;
     // Don't reset L2 and R2, these are handled in set_triggers
@@ -466,6 +487,7 @@ void PS5Joypad::set_pressed_buttons(unsigned int pressed) {
   send_report(*this->_state);
 }
 void PS5Joypad::set_triggers(int16_t left, int16_t right) {
+  std::lock_guard lock(this->_state->mutex);
   this->_state->current_state.z = scale_value(left, 0, 255, uhid::PS5_AXIS_MIN, uhid::PS5_AXIS_MAX);
   this->_state->current_state.rz = scale_value(right, 0, 255, uhid::PS5_AXIS_MIN, uhid::PS5_AXIS_MAX);
 
@@ -482,6 +504,7 @@ void PS5Joypad::set_triggers(int16_t left, int16_t right) {
   send_report(*this->_state);
 }
 void PS5Joypad::set_stick(Joypad::STICK_POSITION stick_type, short x, short y) {
+  std::lock_guard lock(this->_state->mutex);
   switch (stick_type) {
   case RS: {
     this->_state->current_state.rx = scale_value(x, -32768, 32767, uhid::PS5_AXIS_MIN, uhid::PS5_AXIS_MAX);
@@ -498,6 +521,7 @@ void PS5Joypad::set_stick(Joypad::STICK_POSITION stick_type, short x, short y) {
   }
 }
 void PS5Joypad::set_on_rumble(const std::function<void(int, int)> &callback) {
+  std::lock_guard lock(this->_state->mutex);
   this->_state->on_rumble = callback;
 }
 
@@ -510,6 +534,7 @@ static __le16 to_le_signed(float original, float value) {
 }
 
 void PS5Joypad::set_motion(PS5Joypad::MOTION_TYPE type, float x, float y, float z) {
+  std::lock_guard lock(this->_state->mutex);
   switch (type) {
   case ACCELERATION: {
     this->_state->current_state.accel[0] = to_le_signed(x, (x * uhid::SDL_STANDARD_GRAVITY_CONST * 100));
@@ -531,6 +556,7 @@ void PS5Joypad::set_motion(PS5Joypad::MOTION_TYPE type, float x, float y, float 
 }
 
 void PS5Joypad::set_battery(PS5Joypad::BATTERY_STATE state, int percentage) {
+  std::lock_guard lock(this->_state->mutex);
   /*
    * Each unit of battery data corresponds to 10%
    * 0 = 0-9%, 1 = 10-19%, .. and 10 = 100%
@@ -541,14 +567,17 @@ void PS5Joypad::set_battery(PS5Joypad::BATTERY_STATE state, int percentage) {
 }
 
 void PS5Joypad::set_on_led(const std::function<void(int, int, int)> &callback) {
+  std::lock_guard lock(this->_state->mutex);
   this->_state->on_led = callback;
 }
 
 void PS5Joypad::set_on_trigger_effect(const std::function<void(const TriggerEffect &)> &callback) {
+  std::lock_guard lock(this->_state->mutex);
   this->_state->on_trigger_effect = callback;
 }
 
 void PS5Joypad::place_finger(int finger_nr, uint16_t x, uint16_t y) {
+  std::lock_guard lock(this->_state->mutex);
   if (finger_nr <= 1) {
     // If this finger was previously unpressed, we should increase the touch id
     if (this->_state->current_state.points[finger_nr].contact == 1) {
@@ -567,6 +596,7 @@ void PS5Joypad::place_finger(int finger_nr, uint16_t x, uint16_t y) {
 }
 
 void PS5Joypad::release_finger(int finger_nr) {
+  std::lock_guard lock(this->_state->mutex);
   if (finger_nr <= 1) {
     // if it goes above 0x7F we should reset it to 0
     if (this->_state->last_touch_id >= 0x7E) {
